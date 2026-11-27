@@ -3271,13 +3271,19 @@ def create_app() -> Flask:
         con = connect(app)
 
         try:
+
+
+            # WOLF_OS_V3_LEGACY_LOCK_V1
+            if con.engine == "sqlite":
+                con.execute("BEGIN IMMEDIATE")
+
             order = con.execute(
                 """
                 SELECT *
                 FROM orders
                 WHERE id = ? AND store_id = ?
                 LIMIT 1
-                """,
+                """ + (" FOR UPDATE" if con.engine == "postgresql" else ""),
                 (
                     order_id,
                     context.get("store_id"),
@@ -3285,7 +3291,22 @@ def create_app() -> Flask:
             ).fetchone()
 
             if order is None:
+                con.rollback()
                 return jsonify({"ok": False, "error": "Order not found."}), 404
+
+            from .payment_protection_v3 import (
+                require_legacy_payment_write_allowed,
+                V3PaymentProtected,
+            )
+
+            try:
+                require_legacy_payment_write_allowed(con, order_id)
+            except V3PaymentProtected as exc:
+                con.rollback()
+                return jsonify({
+                    "ok": False,
+                    "error": str(exc),
+                }), 409
 
             try:
                 amount_cents = int(
@@ -3294,6 +3315,7 @@ def create_app() -> Flask:
                     else order["total_cents"]
                 )
             except (TypeError, ValueError):
+                con.rollback()
                 return jsonify(
                     {
                         "ok": False,
@@ -3612,6 +3634,30 @@ def create_app() -> Flask:
         try:
             ensure_payment_freedom_table(con)
 
+            # WOLF_OS_V3_LEGACY_LOCK_V1
+            if con.engine == "sqlite":
+                con.execute("BEGIN IMMEDIATE")
+            elif con.engine == "postgresql":
+                con.execute(
+                    "SELECT id FROM orders WHERE id = ? FOR UPDATE",
+                    (order_id,),
+                ).fetchone()
+
+            from .payment_protection_v3 import (
+                require_legacy_payment_write_allowed,
+                V3PaymentProtected,
+            )
+
+            try:
+                require_legacy_payment_write_allowed(con, order_id)
+            except V3PaymentProtected as exc:
+                con.rollback()
+                return jsonify({
+                    "ok": False,
+                    "error": str(exc),
+                }), 409
+
+
             order = con.execute(
                 """
                 SELECT *
@@ -3623,6 +3669,7 @@ def create_app() -> Flask:
             ).fetchone()
 
             if order is None:
+                con.rollback()
                 return jsonify(
                     {
                         "ok": False,
@@ -3697,6 +3744,7 @@ def create_app() -> Flask:
                     1000
                 )
             except ValueError as exc:
+                con.rollback()
                 return jsonify(
                     {
                         "ok": False,
@@ -3710,6 +3758,7 @@ def create_app() -> Flask:
                     ("https://", "http://")
                 )
             ):
+                con.rollback()
                 return jsonify(
                     {
                         "ok": False,
@@ -3737,6 +3786,7 @@ def create_app() -> Flask:
                 TypeError,
                 ValueError
             ):
+                con.rollback()
                 return jsonify(
                     {
                         "ok": False,
@@ -3748,6 +3798,7 @@ def create_app() -> Flask:
                 ), 400
 
             if amount_cents < 0:
+                con.rollback()
                 return jsonify(
                     {
                         "ok": False,
