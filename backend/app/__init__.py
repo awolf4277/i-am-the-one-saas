@@ -809,6 +809,20 @@ def create_app() -> Flask:
 
     ensure_schema(app)
 
+    # WOLF_OS_V3_LEDGER_INITIALIZATION_V1
+    from .payment_ledger_db_v3 import create_ledger_schema
+
+    ledger_connection = connect_database(app)
+
+    try:
+        create_ledger_schema(ledger_connection)
+        ledger_connection.commit()
+    except Exception:
+        ledger_connection.rollback()
+        raise
+    finally:
+        ledger_connection.close()
+
 
     # CUSTOMER_LAUNCH_MANAGER_CUSTOMER_AUTH_V1
     def customer_owner_context() -> dict[str, Any] | None:
@@ -877,6 +891,218 @@ def create_app() -> Flask:
             ),
             401,
         )
+
+
+    # WOLF_OS_V3_TRANSACTION_API_V1
+
+    def v3_transaction_response(order_id, tenant_id=None):
+
+        from .payment_freedom_bridge_v3 import record_payment_and_sync
+
+        from .atomic_payment_service_v3 import (
+            PaymentError,
+            PaymentConflict,
+            PaymentNotFound,
+        )
+
+        con = connect(app)
+
+        try:
+            if tenant_id is None:
+                order = con.execute(
+                    """
+                    SELECT id, store_id, total_cents
+                    FROM orders
+                    WHERE id = ?
+                    """,
+                    (order_id,),
+                ).fetchone()
+            else:
+                order = con.execute(
+                    """
+                    SELECT id, store_id, total_cents
+                    FROM orders
+                    WHERE id = ? AND store_id = ?
+                    """,
+                    (order_id, tenant_id),
+                ).fetchone()
+
+            if order is None:
+                return jsonify({
+                    "ok": False,
+                    "error": "Order not found."
+                }), 404
+
+            store_id = order["store_id"]
+
+            if request.method == "GET":
+
+                rows = con.execute(
+                    """
+                    SELECT transaction_id,
+                           amount_cents,
+                           payment_reference,
+                           created_at
+                    FROM payment_transactions_v3
+                    WHERE order_id = ?
+                      AND store_id = ?
+                    ORDER BY created_at, transaction_id
+                    """,
+                    (order_id, store_id),
+                ).fetchall()
+
+                transactions = [dict(row) for row in rows]
+
+                received = sum(
+                    int(row["amount_cents"])
+                    for row in transactions
+                )
+
+                total = int(order["total_cents"] or 0)
+
+                return jsonify({
+                    "ok": True,
+                    "order_id": order_id,
+                    "store_id": store_id,
+                    "total_cents": total,
+                    "v3_received_cents": received,
+                    "transactions": transactions,
+                })
+
+            payload = request.get_json(silent=True)
+
+            if not isinstance(payload, dict):
+                return jsonify({
+                    "ok": False,
+                    "error": "JSON object required."
+                }), 400
+
+            if "store_id" in payload:
+                return jsonify({
+                    "ok": False,
+                    "error": "Tenant identity is server-controlled."
+                }), 400
+
+            transaction_id = payload.get("transaction_id")
+            amount_cents = payload.get("amount_cents")
+            reference = payload.get("payment_reference", "")
+
+            if (
+                not isinstance(transaction_id, str)
+                or not transaction_id.strip()
+                or len(transaction_id) > 128
+            ):
+                return jsonify({
+                    "ok": False,
+                    "error": "Valid transaction_id required."
+                }), 400
+
+            if (
+                type(amount_cents) is not int
+                or amount_cents <= 0
+                or amount_cents > 9223372036854775807
+            ):
+                return jsonify({
+                    "ok": False,
+                    "error": "Valid positive integer amount_cents required."
+                }), 400
+
+            if not isinstance(reference, str) or len(reference) > 250:
+                return jsonify({
+                    "ok": False,
+                    "error": "Invalid payment reference."
+                }), 400
+
+            # End the initial read transaction before
+            # entering the certified payment service.
+            con.rollback()
+
+            result = record_payment_and_sync(
+                con,
+                transaction_id=transaction_id,
+                store_id=store_id,
+                order_id=order_id,
+                amount_cents=amount_cents,
+                payment_reference=reference,
+            )
+
+            return jsonify(result), (
+                200 if result.get("duplicate") else 201
+            )
+
+        except PaymentNotFound as exc:
+            con.rollback()
+            return jsonify({
+                "ok": False,
+                "error": str(exc)
+            }), 404
+
+        except PaymentConflict as exc:
+            con.rollback()
+            return jsonify({
+                "ok": False,
+                "error": str(exc)
+            }), 409
+
+        except PaymentError as exc:
+            con.rollback()
+            return jsonify({
+                "ok": False,
+                "error": str(exc)
+            }), 400
+
+        except Exception:
+            con.rollback()
+            app.logger.exception("V3 transaction operation failed")
+
+            return jsonify({
+                "ok": False,
+                "error": "Financial transaction could not be completed."
+            }), 500
+
+        finally:
+            con.close()
+
+
+    @app.route(
+        "/api/owner/payment-transactions/<order_id>",
+        methods=["GET", "POST"],
+    )
+    def owner_payment_transactions_v3(order_id):
+
+        ok, error = require_owner()
+
+        if not ok:
+            return error
+
+        return v3_transaction_response(order_id)
+
+
+    @app.route(
+        "/api/customer-owner/payment-transactions/<order_id>",
+        methods=["GET", "POST"],
+    )
+    def customer_owner_payment_transactions_v3(order_id):
+
+        ok, error = require_customer_owner()
+
+        if not ok:
+            return error
+
+        context = customer_owner_context() or {}
+        store_id = context.get("store_id")
+
+        if not store_id:
+            return jsonify({
+                "ok": False,
+                "error": "Authenticated tenant required."
+            }), 401
+
+        return v3_transaction_response(
+            order_id,
+            tenant_id=store_id,
+        )
+
 
     @app.get("/")
     def root():
